@@ -56,7 +56,7 @@ const FALLBACK_ZONES  = 41;
 const OPENAPI_PORT    = 16021;
 const EXTCONTROL_PORT = 60222;
 const BIG_ENDIAN      = 1;
-const REARM_INTERVAL  = 10000;
+const STATUS_INTERVAL = 10000; // Read-only check; never re-arm a healthy stream.
 
 /* Auth tokens are NEVER stored in this file. They live in SignalRGB own settings
  * store via service.saveSetting(), obtained either by auto-pairing or by pasting an
@@ -96,6 +96,9 @@ class MagRgbDevice {
 		this.lastArm     = 0;
 		this.lastFrame   = 0;
 		this.armVerified = false;
+		this.lastCheck = 0;
+		this.checkPending = false;
+		this.stopping = false;
 	}
 
 	setupLeds() {
@@ -129,6 +132,8 @@ class MagRgbDevice {
 	 * status. Only 401/403 is acted on immediately, since that means a dead token. */
 	armExtControl() {
 		this.lastArm = Date.now();
+		this.lastCheck = this.lastArm;
+		this.armVerified = false;
 		const base = "http://" + this.ip + ":" + this.port + "/api/v1/" + this.token;
 
 		Http.request("PUT", base + "/effects",
@@ -142,28 +147,39 @@ class MagRgbDevice {
 					return;
 				}
 
-				if (this.armVerified) { return; }
-				this.verifyExtControl();
+				if (this.stopping) { return; }
+				this.verifyExtControl(false);
 			});
 	}
 
 	/* GET returns a body, so its status is meaningful. Expected: "*ExtControl*" */
-	verifyExtControl() {
+	verifyExtControl(recover = false) {
+		if (this.stopping || this.checkPending) { return; }
+		this.checkPending = true;
+		this.lastCheck = Date.now();
 		const url = "http://" + this.ip + ":" + this.port + "/api/v1/" + this.token + "/effects/select";
 		Http.request("GET", url, null, (xhr) => {
 			if (xhr.readyState !== 4) { return; }
-
+			this.checkPending = false;
+			if (this.stopping) { return; }
 			if (xhr.status !== 200) {
-				device.log("could not verify extControl, HTTP " + xhr.status);
-
-				return;
+				device.log("MAGRGB status check failed: HTTP " + xhr.status);
+				return; // A transport failure is not proof that streaming stopped.
 			}
-
-			if (xhr.response && xhr.response.indexOf("ExtControl") !== -1) {
+			let effect;
+			try { effect = JSON.parse(xhr.response); }
+			catch (e) { effect = String(xhr.response || "").trim(); }
+			if (typeof effect !== "string" || !effect.trim()) { return; }
+			if (effect.indexOf("ExtControl") !== -1) {
+				if (!this.armVerified) { device.log("extControl active, streaming " + this.zones + " zones"); }
 				this.armVerified = true;
-				device.log("extControl active, streaming " + this.zones + " zones");
 			} else {
-				device.log("extControl did not take, device reports " + xhr.response);
+				this.armVerified = false;
+				device.log("MAGRGB external mode lost: " + effect);
+				if (recover && Date.now() - this.lastArm >= STATUS_INTERVAL) {
+					device.log("MAGRGB recovering external mode");
+					this.armExtControl();
+				}
 			}
 		});
 	}
@@ -216,7 +232,7 @@ class MagRgbDevice {
 		if (!shutdown && now - this.lastFrame < this.frameInterval(s.rate)) { return; }
 		this.lastFrame = now;
 
-		if (now - this.lastArm > REARM_INTERVAL) { this.armExtControl(); }
+		if (!shutdown && now - this.lastCheck >= STATUS_INTERVAL) { this.verifyExtControl(true); }
 
 		udp.send(this.ip, this.streamPort, this.buildFrame(s, shutdown), BIG_ENDIAN);
 	}
@@ -234,6 +250,7 @@ export function Initialize() {
 	MAGRGB.setupLeds();
 	MAGRGB.setPower(true);
 	MAGRGB.armExtControl();
+	device.log("RT stability fix active: status-only checks");
 	device.log("MAGRGB ready: " + MAGRGB.zones + " zones @ " + MAGRGB.ip + ":" + MAGRGB.streamPort);
 }
 
@@ -242,6 +259,7 @@ export function Render() {
 }
 
 export function Shutdown(suspend) {
+	MAGRGB.stopping = true;
 	MAGRGB.sendFrame(true);
 
 	const off = settings().offOnExit;
